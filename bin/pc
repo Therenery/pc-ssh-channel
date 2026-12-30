@@ -5,7 +5,11 @@
 #
 # 用法:
 #   pc "命令"                          在电脑上执行一条命令
-#   pc                                 开交互 shell
+#   pc                                 开默认持久会话（接回 admin）
+#   pc -s <会话名> / --session <名>    开或接回指定名字的独立持久会话
+#   pc --new                           开一个本窗口专属的独立持久会话（pc-<PID>）
+#   pc --ls                            列出电脑上当前的 psmux 持久会话
+#   pc --raw                           开普通裸 PowerShell（不进 psmux）
 #   pc --scp "F:\路径\文件" [本地路径]  把电脑上的文件拉到本机
 #
 # 调试: PC_DEBUG=1 pc ...
@@ -492,10 +496,53 @@ probe_all() {
 # ---------- 主流程 ----------
 
 MODE=run
-if [ "${1:-}" = "--scp" ]; then
-  MODE=scp
-  shift
-fi
+INTERACTIVE=0
+SESSION_MODE=default
+SESSION_NAME=""
+
+case "${1:-}" in
+  --scp)
+    MODE=scp
+    shift
+    ;;
+  -s|--session)
+    if [ $# -lt 2 ]; then
+      echo "用法: pc -s <会话名>" >&2
+      exit 64
+    fi
+    if ! printf '%s' "$2" | grep -qE '^[A-Za-z0-9._-]+$'; then
+      echo "pc: invalid session name '$2' (allowed: A-Za-z0-9._-)" >&2
+      exit 64
+    fi
+    INTERACTIVE=1
+    SESSION_MODE=psmux
+    SESSION_NAME="$2"
+    shift 2
+    if [ $# -gt 0 ]; then
+      echo "pc: -s/--session does not accept extra command arguments" >&2
+      exit 64
+    fi
+    ;;
+  --new)
+    INTERACTIVE=1
+    SESSION_MODE=psmux
+    SESSION_NAME="pc-$$"
+    shift
+    ;;
+  --raw)
+    INTERACTIVE=1
+    SESSION_MODE=raw
+    shift
+    ;;
+  --ls)
+    shift
+    set -- "psmux -L win ls"
+    ;;
+  "")
+    INTERACTIVE=1
+    SESSION_MODE=default
+    ;;
+esac
 
 # --learn-lan <route>：内部用。借已连通的路问电脑的局域网 IPv4，存下来供下次判断。
 # 只在手机网络指纹变化后触发一次，不会每次都多开一条连接。
@@ -532,7 +579,7 @@ ROUTES=$(detect_routes)
 dbg "routes=[$ROUTES]"
 
 if [ -z "$ROUTES" ]; then
-  if [ "$MODE" = "run" ] && [ $# -eq 0 ]; then
+  if [ "$MODE" = "run" ] && [ "$INTERACTIVE" -eq 1 ]; then
     dbg "no candidate routes yet, waiting for network..."
   else
     echo "pc: no candidate routes available (check Tailscale or global IPv6)" >&2
@@ -566,7 +613,7 @@ if [ -n "$ROUTES" ]; then
   probe_all || true
 fi
 if [ -z "$WINNERS" ]; then
-  if [ "$MODE" = "run" ] && [ $# -eq 0 ]; then
+  if [ "$MODE" = "run" ] && [ "$INTERACTIVE" -eq 1 ]; then
     # 交互模式：不直接退出，进入退避自愈循环直到连上或 Ctrl-C
     delay=2
     while [ -z "$WINNERS" ]; do
@@ -643,10 +690,14 @@ local_try_ssh() {
     elapsed=$(( $(date +%s) - PC_START_TS ))
     dbg "connected via $r (${elapsed}s)"
     PC_CONNECTED=1
-    if [ $# -gt 0 ]; then
-      ssh "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" "$ROUTE_TARGET" "$@"
+    if [ "$INTERACTIVE" -eq 1 ]; then
+      case "$SESSION_MODE" in
+        psmux) ssh -t "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" "$ROUTE_TARGET" "psmux -L win new-session -A -s $SESSION_NAME" ;;
+        raw)   ssh -t "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" "$ROUTE_TARGET" "pwsh -NoProfile" ;;
+        *)     ssh -t "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" "$ROUTE_TARGET" ;;
+      esac
     else
-      ssh -t "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" "$ROUTE_TARGET"
+      ssh "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" "$ROUTE_TARGET" "$@"
     fi
     rc=$?
     if [ "$rc" -ne 255 ]; then
@@ -662,7 +713,7 @@ local_try_ssh() {
   return 255
 }
 
-if [ $# -eq 0 ]; then
+if [ "$INTERACTIVE" -eq 1 ]; then
   # 交互模式：断线后持续退避重连，Ctrl-C 随时退出
   delay=2
   while true; do
