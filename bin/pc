@@ -523,20 +523,43 @@ case "${1:-}" in
       exit 64
     fi
     ;;
-  --new)
+  --new|-new)
     INTERACTIVE=1
     SESSION_MODE=psmux
     SESSION_NAME="pc-$$"
     shift
     ;;
-  --raw)
+  --raw|-raw)
     INTERACTIVE=1
     SESSION_MODE=raw
     shift
     ;;
-  --ls)
+  --ls|-ls)
     shift
     set -- "psmux -L win ls"
+    ;;
+  -h|--help)
+    cat <<'EOF'
+用法:
+  pc                              开默认持久会话（接回 admin）
+  pc -s <会话名> / --session <名> 开或接回指定名字的独立持久会话
+  pc --new                        开本窗口专属的独立持久会话（pc-<PID>）
+  pc --ls                         列出电脑上当前的 psmux 持久会话
+  pc --raw                        开普通裸 PowerShell（不进 psmux）
+  pc "命令"                       在电脑上执行一条命令
+  pc --scp "F:\路径\文件" [本地]  把电脑上的文件拉到本机
+  pc -h / --help                  显示本帮助
+EOF
+    exit 0
+    ;;
+  --learn-lan)
+    ;;
+  --)
+    shift
+    ;;
+  --*)
+    echo "pc: unknown option '$1' (run 'pc --help' for usage)" >&2
+    exit 64
     ;;
   "")
     INTERACTIVE=1
@@ -692,12 +715,12 @@ local_try_ssh() {
     PC_CONNECTED=1
     if [ "$INTERACTIVE" -eq 1 ]; then
       case "$SESSION_MODE" in
-        psmux) ssh -t "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" "$ROUTE_TARGET" "psmux -L win new-session -A -s $SESSION_NAME" ;;
-        raw)   ssh -t "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" "$ROUTE_TARGET" "pwsh -NoProfile" ;;
-        *)     ssh -t "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" "$ROUTE_TARGET" ;;
+        psmux) ssh -t "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" -- "$ROUTE_TARGET" "psmux -L win new-session -A -s $SESSION_NAME" ;;
+        raw)   ssh -t "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" -- "$ROUTE_TARGET" "pwsh -NoProfile" ;;
+        *)     ssh -t "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" -- "$ROUTE_TARGET" ;;
       esac
     else
-      ssh "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" "$ROUTE_TARGET" "$@"
+      ssh "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" -- "$ROUTE_TARGET" "$@"
     fi
     rc=$?
     if [ "$rc" -ne 255 ]; then
