@@ -6,8 +6,8 @@
 # 用法:
 #   pc "命令"                          在电脑上执行一条命令
 #   pc                                 开默认持久会话（接回 admin）
-#   pc -s <会话名> / --session <名>    开或接回指定名字的独立持久会话
-#   pc --new                           开一个本窗口专属的独立持久会话（pc-<PID>）
+#   pc @<名> / -s <会话名>             开或接回指定名字的独立持久会话（如 pc @2 / pc @work）
+#   pc @ / --new                       自动分配最小空闲短编号（2, 3, 4...）新建持久会话
 #   pc --ls                            列出电脑上当前的 psmux 持久会话
 #   pc --raw                           开普通裸 PowerShell（不进 psmux）
 #   pc --scp "F:\路径\文件" [本地路径]  把电脑上的文件拉到本机
@@ -499,6 +499,7 @@ MODE=run
 INTERACTIVE=0
 SESSION_MODE=default
 SESSION_NAME=""
+SESSION_AUTO=0
 
 case "${1:-}" in
   --scp)
@@ -523,11 +524,31 @@ case "${1:-}" in
       exit 64
     fi
     ;;
-  --new|-new)
+  --new|-new|@)
     INTERACTIVE=1
     SESSION_MODE=psmux
-    SESSION_NAME="pc-$$"
+    SESSION_AUTO=1
     shift
+    if [ $# -gt 0 ]; then
+      echo "pc: @/--new does not accept extra command arguments" >&2
+      exit 64
+    fi
+    ;;
+  @*)
+    name="${1#@}"
+    if ! printf '%s' "$name" | grep -qE '^[A-Za-z0-9._-]+$'; then
+      echo "pc: invalid session name '$name' (allowed: A-Za-z0-9._-)" >&2
+      exit 64
+    fi
+    INTERACTIVE=1
+    SESSION_MODE=psmux
+    SESSION_NAME="$name"
+    SESSION_AUTO=0
+    shift
+    if [ $# -gt 0 ]; then
+      echo "pc: @$name does not accept extra command arguments" >&2
+      exit 64
+    fi
     ;;
   --raw|-raw)
     INTERACTIVE=1
@@ -542,8 +563,8 @@ case "${1:-}" in
     cat <<'EOF'
 用法:
   pc                              开默认持久会话（接回 admin）
-  pc -s <会话名> / --session <名> 开或接回指定名字的独立持久会话
-  pc --new                        开本窗口专属的独立持久会话（pc-<PID>）
+  pc @<名> / -s <会话名>          开或接回指定名字的独立持久会话（如 pc @2 / pc @work）
+  pc @ / --new                    自动选最小空闲短编号（2, 3, 4...）新建独立持久会话
   pc --ls                         列出电脑上当前的 psmux 持久会话
   pc --raw                        开普通裸 PowerShell（不进 psmux）
   pc "命令"                       在电脑上执行一条命令
@@ -705,17 +726,35 @@ if [ "$MODE" = "scp" ]; then
   exit 255
 fi
 
+pick_next_session() {
+  local existing n=2
+  existing=$(ssh "${SSHOPTS[@]}" -p "$PC_PORT" -o BatchMode=yes "${ROUTE_OPTS[@]}" -- "$ROUTE_TARGET" "psmux -L win ls" 2>/dev/null \
+    | awk -F: '{print $1}' | tr -d '\r ')
+  while printf '%s\n' "$existing" | grep -qx "$n"; do
+    n=$(( n + 1 ))
+  done
+  SESSION_NAME="$n"
+  SESSION_AUTO=0
+  printf 'pc: session @%s\n' "$SESSION_NAME" >&2
+}
+
 local_try_ssh() {
   local r rc elapsed
   for r in $WINNERS; do
     build_route "$r" "$CONN_CT" || continue
     stop_ticker
+    if [ "$INTERACTIVE" -eq 1 ] && [ "$SESSION_MODE" = "psmux" ] && [ "$SESSION_AUTO" -eq 1 ]; then
+      pick_next_session
+    fi
     elapsed=$(( $(date +%s) - PC_START_TS ))
     dbg "connected via $r (${elapsed}s)"
     PC_CONNECTED=1
     if [ "$INTERACTIVE" -eq 1 ]; then
       case "$SESSION_MODE" in
-        psmux) ssh -t "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" -- "$ROUTE_TARGET" "psmux -L win new-session -A -s $SESSION_NAME" ;;
+        psmux)
+          dbg "session @$SESSION_NAME"
+          ssh -t "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" -- "$ROUTE_TARGET" "psmux -L win new-session -A -s $SESSION_NAME"
+          ;;
         raw)   ssh -t "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" -- "$ROUTE_TARGET" "pwsh -NoProfile" ;;
         *)     ssh -t "${SSHOPTS[@]}" -p "$PC_PORT" "${ROUTE_OPTS[@]}" -- "$ROUTE_TARGET" ;;
       esac
