@@ -55,8 +55,8 @@ fi
 export PC_TS_BASE TS_SOCK PC_TS_SOCKS_HOST PC_TS_SOCKS_PORT
 
 SSHOPTS=(-o StrictHostKeyChecking=accept-new
-         -o ServerAliveInterval=5
-         -o ServerAliveCountMax=6)
+         -o ServerAliveInterval=4
+         -o ServerAliveCountMax=3)
 PROBE_TIMEOUT=15    # 单条探针总上限（秒）；移动网络下 8 秒经常不够
 PROBE_CT=8          # 探针 TCP 连接超时
 CONN_CT=10          # 正式连接超时（覆盖 DERP 冷握手延迟）
@@ -64,6 +64,7 @@ CONN_CT=10          # 正式连接超时（覆盖 DERP 冷握手延迟）
 PC_CONNECTED=0
 PC_START_TS=$(date +%s)
 TICKER_PID=""
+CURRENT_PDIR=""
 
 stop_ticker() {
   local p="${TICKER_PID:-}"
@@ -74,7 +75,16 @@ stop_ticker() {
     [ -t 2 ] && printf '\r\033[K' >&2
   fi
 }
-trap stop_ticker EXIT INT TERM
+
+cleanup() {
+  stop_ticker
+  if [ -n "${CURRENT_PDIR:-}" ]; then
+    rm -rf "$CURRENT_PDIR" 2>/dev/null || true
+    CURRENT_PDIR=""
+  fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
 
 start_ticker() {
   [ -n "${PC_QUIET:-}" ] && return 0
@@ -204,7 +214,7 @@ detect_routes() {
   if [ -n "$LAN_HOST" ]; then
     out="lan"
   fi
-  if [ -n "$PC_TS_IP" ] && ip -4 addr show 2>/dev/null | grep -q "inet 100\."; then
+  if [ -n "$PC_TS_IP" ] && ip -4 addr show 2>/dev/null | grep -qE "inet (100\.|198\.18\.)"; then
     if [ -z "$out" ]; then out="app"; else out="$out app"; fi
   fi
   if [ -n "$PC_V6_HOST" ] && has_global_v6; then
@@ -243,6 +253,10 @@ ts_start() {
   mkdir -p "$PC_TS_BASE/run" "$PC_TS_BASE/state"
   [ -S "$TS_SOCK" ] && pgrep -x tailscaled >/dev/null 2>&1 && return 0
   rm -f "$TS_SOCK"
+  local log="$PC_TS_BASE/run/daemon.log"
+  if [ -f "$log" ] && [ "$(wc -c < "$log" 2>/dev/null || echo 0)" -gt 2097152 ]; then
+    tail -n 500 "$log" > "$log.tmp" 2>/dev/null && mv -f "$log.tmp" "$log" 2>/dev/null || rm -f "$log.tmp" 2>/dev/null
+  fi
   dbg "starting tailscaled"
   # 9>&- 必须加：否则 daemon 继承锁句柄，锁永远不释放
   nohup "$PC_TS_BASE/tailscaled" --tun=userspace-networking \
@@ -250,11 +264,40 @@ ts_start() {
     --outbound-http-proxy-listen="$PC_TS_SOCKS_HOST:$PC_TS_SOCKS_PORT" \
     --socket="$TS_SOCK" \
     --state="$PC_TS_BASE/state/tailscaled.state" \
-    --port=41641 >> "$PC_TS_BASE/run/daemon.log" 2>&1 < /dev/null 9>&- &
+    --port=41641 >> "$log" 2>&1 < /dev/null 9>&- &
   echo $! > "$PC_TS_BASE/run/tsd.pid"
   local i
   for i in $(seq 1 60); do [ -S "$TS_SOCK" ] && return 0; sleep 0.1; done
   return 1
+}
+
+# 拿锁重启僵死或丢 socket 的 tailscaled；传 "force" 时即使 1066 仍在监听也强制重启
+force_restart_ts() {
+  local force="${1:-}"
+  mkdir -p "$PC_TS_BASE/run" "$PC_TS_BASE/state"
+  exec 9>"$PC_TS_BASE/run/pc-ts.lock"
+  if flock -w 20 9; then
+    if ! pgrep -f "ssh.*$PC_TS_IP|tailscale.* nc |ProxyCommand=ts-" >/dev/null 2>&1; then
+      if pgrep -x tailscaled >/dev/null 2>&1; then
+        if [ "$force" = "force" ] || [ ! -S "$TS_SOCK" ]; then
+          dbg "restarting tailscaled (${force:-missing socket})"
+          pkill -x tailscaled 2>/dev/null || true
+          local i
+          for i in $(seq 1 25); do pgrep -x tailscaled >/dev/null 2>&1 || break; sleep 0.2; done
+          pkill -9 -x tailscaled 2>/dev/null || true
+          rm -f "$TS_SOCK"
+        fi
+      fi
+    else
+      dbg "active tailscale ssh session found, skipping tailscaled restart"
+    fi
+    exec 9>&-
+    ensure_ts >/dev/null 2>&1
+    return $?
+  else
+    exec 9>&-
+    return 1
+  fi
 }
 
 # 取节点名，up 必须显式带上，否则 tailscale 会拒绝执行
@@ -343,7 +386,7 @@ build_route() {
            ROUTE_SCP_TARGET="$PC_USER@[$PC_V6_HOST]" ;;
     srv)   ROUTE_TARGET="$PC_USER@$PC_TS_IP"
            ROUTE_SCP_TARGET="$ROUTE_TARGET"
-           local srv_cmd="ssh -p $PC_SRV_PORT -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=$ct"
+           local srv_cmd="ssh -p $PC_SRV_PORT -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=$ct -o ServerAliveInterval=4 -o ServerAliveCountMax=3"
            [ -r "$PC_SRV_ID" ] && srv_cmd="$srv_cmd -i $PC_SRV_ID"
            srv_cmd="$srv_cmd -W %h:%p $PC_SRV_USER@$PC_SRV_HOST"
            ROUTE_OPTS+=(-o "ProxyCommand=$srv_cmd") ;;
@@ -390,6 +433,7 @@ probe_all() {
   local -a pids=()
   local PDIR
   PDIR=$(mktemp -d /tmp/.pcprobe.XXXXXX) || return 1
+  CURRENT_PDIR="$PDIR"
 
   # 局域网单独先试：同网段 1ms 直连，通了就不必再拉起 tailscaled
   local todo="$ROUTES"
@@ -399,13 +443,14 @@ probe_all() {
         dbg "probe passed: lan"
         WINNERS="lan"
         rm -rf "$PDIR"
+        CURRENT_PDIR=""
         return 0
       fi
       dbg "probe failed: lan"
       todo=$(echo "$ROUTES" | tr ' ' '\n' | grep -v '^lan$' | tr '\n' ' ')
       ;;
   esac
-  [ -n "${todo// /}" ] || { rm -rf "$PDIR"; WINNERS=""; return 1; }
+  [ -n "${todo// /}" ] || { rm -rf "$PDIR"; CURRENT_PDIR=""; WINNERS=""; return 1; }
 
   for r in $todo; do
     ( probe_one "$r" && printf '%s\n' "$r" >> "$PDIR/winners.list" ) &
@@ -422,8 +467,8 @@ probe_all() {
     fi
   done
 
-  # 首个赢家出现后给 0.35s 宽限期，顺便收下已经几乎同时握完手的备选快路
-  local grace="${1:-0.35}"
+  # 首个赢家出现后给 0.6s 宽限期，顺便收下已经几乎同时握完手的备选快路
+  local grace="${1:-0.6}"
   if [ "$hit" -eq 1 ] && [ "$remaining" -gt 0 ]; then
     sleep "$grace"
   fi
@@ -440,6 +485,7 @@ probe_all() {
   fi
   for r in $WINNERS; do dbg "race winner: $r"; done
   rm -rf "$PDIR"
+  CURRENT_PDIR=""
   [ "$hit" -eq 1 ]
 }
 
@@ -486,46 +532,65 @@ ROUTES=$(detect_routes)
 dbg "routes=[$ROUTES]"
 
 if [ -z "$ROUTES" ]; then
-  echo "pc: no candidate routes available (check Tailscale or global IPv6)" >&2
-  exit 255
-fi
-
-start_ticker
-WINNERS=""
-if ! probe_all; then
-  # 拿锁后再决定是否重启 tailscaled，避免并发 pc 调用互相误杀
-  exec 9>"$PC_TS_BASE/run/pc-ts.lock"
-  if flock -w 40 9; then
-    if ! ts_port_alive && pgrep -x tailscaled >/dev/null 2>&1 \
-       && ! pgrep -f "ssh.*$PC_TS_IP|tailscale.* nc |ProxyCommand=ts-" >/dev/null 2>&1; then
-      dbg "all probes failed, restarting tailscaled and retrying"
-      pkill -x tailscaled 2>/dev/null
-      sleep 0.5
-      pkill -9 -x tailscaled 2>/dev/null
-      rm -f "$TS_SOCK"
-    fi
-    exec 9>&-
-    ensure_ts >/dev/null 2>&1 && probe_all
+  if [ "$MODE" = "run" ] && [ $# -eq 0 ]; then
+    dbg "no candidate routes yet, waiting for network..."
   else
-    exec 9>&-
+    echo "pc: no candidate routes available (check Tailscale or global IPv6)" >&2
+    exit 255
   fi
 fi
-if [ -z "$WINNERS" ]; then
-  echo "pc: all routes unreachable (tried: $(echo "$ROUTES" | xargs))" >&2
-  exit 255
-fi
 
-# 全部路径均断线时的全路径自愈与重竞速：重新探测网卡/路由、拉起 tailscaled、放宽宽限期收齐备选路由
+# 全部路径均断线时的全路径自愈与重竞速：重新探测网卡/路由，必要时强制重启僵死 tailscaled
 heal_and_rerace() {
+  local force_ts="${1:-}"
   dbg "all selected routes dropped, healing and re-racing"
   FP=$(env_fp)
   LAN_HOST=$(lan_candidate) || LAN_HOST=""
-  ensure_ts >/dev/null 2>&1 || true
+  ROUTES=$(detect_routes)
+  if [ -n "$ROUTES" ]; then
+    WINNERS=""
+    if [ "$force_ts" != "1" ] && probe_all 1.0; then
+      return 0
+    fi
+  fi
+  force_restart_ts force >/dev/null 2>&1 || true
   ROUTES=$(detect_routes)
   [ -n "$ROUTES" ] || return 1
   WINNERS=""
   probe_all 1.0
 }
+
+start_ticker
+WINNERS=""
+if [ -n "$ROUTES" ]; then
+  probe_all || true
+fi
+if [ -z "$WINNERS" ]; then
+  if [ "$MODE" = "run" ] && [ $# -eq 0 ]; then
+    # 交互模式：不直接退出，进入退避自愈循环直到连上或 Ctrl-C
+    delay=2
+    while [ -z "$WINNERS" ]; do
+      PC_START_TS=$(date +%s)
+      start_ticker
+      heal_and_rerace 1 && break
+      dbg "still unreachable, retrying in ${delay}s (Ctrl-C to exit)"
+      sleep "$delay"
+      delay=$(( delay * 2 ))
+      [ "$delay" -gt 15 ] && delay=15
+    done
+  else
+    # 单条命令 / scp 模式：强制重启僵死 tailscaled 后退避重试 2 次（2s、4s）
+    for delay in 0 2 4; do
+      [ "$delay" -gt 0 ] && { dbg "retrying in ${delay}s..."; sleep "$delay"; }
+      PC_START_TS=$(date +%s)
+      heal_and_rerace 1 && break
+    done
+    if [ -z "$WINNERS" ]; then
+      echo "pc: all routes unreachable (tried: $(echo "$ROUTES" | xargs))" >&2
+      exit 255
+    fi
+  fi
+fi
 
 # pc --scp "F:\路径\文件" [本地路径]：走赢家那条路把文件拉下来，成功后打印本地路径
 if [ "$MODE" = "scp" ]; then
@@ -558,9 +623,14 @@ if [ "$MODE" = "scp" ]; then
     return 1
   }
   local_try_scp && exit 0
-  if heal_and_rerace; then
-    local_try_scp && exit 0
-  fi
+  for delay in 2 4 8; do
+    dbg "scp dropped, healing and retrying in ${delay}s..."
+    sleep "$delay"
+    PC_START_TS=$(date +%s)
+    if heal_and_rerace; then
+      local_try_scp && exit 0
+    fi
+  done
   echo "pc: scp failed after heal & re-race (tried: $(echo "$WINNERS" | xargs))" >&2
   exit 255
 fi
@@ -592,17 +662,46 @@ local_try_ssh() {
   return 255
 }
 
-local_try_ssh "$@"
-RC=$?
-if [ "$RC" -eq 255 ]; then
-  if heal_and_rerace; then
-    local_try_ssh "$@"
+if [ $# -eq 0 ]; then
+  # 交互模式：断线后持续退避重连，Ctrl-C 随时退出
+  delay=2
+  while true; do
+    conn_start=$(date +%s)
+    local_try_ssh
     RC=$?
+    if [ "$RC" -ne 255 ]; then
+      exit "$RC"
+    fi
+    # 若上次连接持续超过 15 秒才断，说明曾经稳定过，退避重置回 2 秒
+    if [ $(( $(date +%s) - conn_start )) -gt 15 ]; then
+      delay=2
+    fi
+    dbg "connection lost, reconnecting in ${delay}s (Ctrl-C to exit)..."
+    sleep "$delay"
+    delay=$(( delay * 2 ))
+    [ "$delay" -gt 15 ] && delay=15
+    PC_START_TS=$(date +%s)
+    start_ticker
+    heal_and_rerace || true
+  done
+else
+  # 单条命令模式：最多退避自愈 3 轮（2s、4s、8s）
+  local_try_ssh "$@"
+  RC=$?
+  for delay in 2 4 8; do
+    [ "$RC" -ne 255 ] && exit "$RC"
+    dbg "command connection lost, healing and retrying in ${delay}s..."
+    sleep "$delay"
+    PC_START_TS=$(date +%s)
+    start_ticker
+    if heal_and_rerace; then
+      local_try_ssh "$@"
+      RC=$?
+    fi
+  done
+  if [ "$RC" -ne 255 ]; then
+    exit "$RC"
   fi
+  echo "pc: all routes failed after heal & re-race" >&2
+  exit 255
 fi
-if [ "$RC" -ne 255 ]; then
-  exit "$RC"
-fi
-
-echo "pc: all routes failed after heal & re-race" >&2
-exit 255

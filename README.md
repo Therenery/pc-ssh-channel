@@ -6,10 +6,10 @@
 
 ## 特性
 
-- **多路由并行探测**：Tailscale 直连、公网 / 校园网 IPv6、tailscaled 用户态（unix socket）、SOCKS5 出口，四条路同时试
-- **路由缓存**：记录上次成功的路由，网络指纹变化时自动失效
-- **断线换路**：正式连接返回 255 时，换下一条已探通的路重连
-- **tailscaled 自愈**：SOCKS 出口活着就直接用；daemon 死了才拉起并 `up`
+- **6 路实时并发竞速**：局域网（`lan`）、Tailscale 直连 / FL Clash 内置 Tailscale（`app`，兼容 `100.x` 与 `198.18.x`）、公网 / 校园网 IPv6（`v6`）、国内云服务器跳板（`srv`）、tailscaled 用户态（`proot`）、SOCKS5 出口（`socks`）；首个胜出后保留 0.6s 宽限期收齐备选快路
+- **循环退避自愈**：交互模式断线或初始无网后持续退避重连（`2s → 4s → 8s → 15s` 上限，`Ctrl-C` 随时退出；稳定连接超过 15s 后重置回 2s）；单条命令与 `--scp` 失败后最多退避重试 3 轮
+- **快速保活判死**：外层 SSH 与 `srv` 内层跳板统一使用 `ServerAliveInterval=4 -o ServerAliveCountMax=3`（12 秒检测断线）
+- **僵死 tailscaled 强制重启**：全路探测失败或 unix socket 缺失且无活跃会话时，强制重启 `tailscaled`；日志超过 2MB 自动保留末尾 500 行
 - **文件通道**：`pc --scp` 拉文件，`pcpush` 推文件（绕开 Windows 命令行 8191 字符上限）
 - **配套小工具**：Everything 搜索、截图缩放取回、手机浏览器下载
 
@@ -44,15 +44,15 @@
 1. `detect_routes` 按本机网络情况列出可用路由
 2. 每条路由起一个后台探针，执行 `ssh ... "exit 0"`
 3. 第一条探通的路立即使用，其余探针取消
-4. 成功的路由写入缓存（按本机地址指纹校验）
-5. 正式命令返回 255（连接层失败）时，换下一条已探通的路重试
+4. 正式命令返回 255（连接层失败）时，换下一条已探通的路重试
+5. 全部断开时执行 `heal_and_rerace`（刷新网卡/路由、必要时强制重启僵死 `tailscaled`），交互模式循环退避重连
 
 路由说明：
 
 | 路由 | 条件 | 说明 |
 | --- | --- | --- |
 | `lan` | 电脑的局域网 IPv4 与本机同网段，或同属一个私有网段大类 | 局域网直连，延迟最低；地址可自动学习 |
-| `app` | 本机有 `100.x` 地址 | 走 Android 上的 Tailscale App |
+| `app` | 本机有 `100.x` 或 `198.18.x` 地址 | 走 Tailscale App 或 FL Clash 内置 Tailscale |
 | `v6` | 本机有公网 IPv6，且配置了 `PC_V6_HOST` | 直连，不需要 VPN |
 | `srv` | 配置了 `PC_SRV_HOST`（或 `SRV_HOST`）且有 `PC_TS_IP` | 经云服务器跳板连电脑 Tailscale IP，不依赖手机端 `tailscaled`，移动网络下可绕开海外 DERP |
 | `proot` | tailscaled 的 unix socket 存在 | 用户态 Tailscale，经 `tailscale nc` |
